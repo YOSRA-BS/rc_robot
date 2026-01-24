@@ -5,6 +5,7 @@
 #include "semphr.h"
 #include <stdio.h>
 #include <string.h>
+#include <stdbool.h>
 
 /* =========================================================
    COMMANDES ROBOT
@@ -45,9 +46,10 @@ uint8_t current_channel = 4;
 ========================================================= */
 #define DS1621_WRITE_ADDR 0x90
 #define DS1621_READ_ADDR  0x91
-#define DS1621_START_CONV 0xEE
+#define DS1621_START_CONVERSION    0xEE
 #define DS1621_READ_TEMP  0xAA
-#define DS1621_CONFIG     0xAC
+#define DS1621_ACCESS_CONFIG       0xAC
+#define DS1621_ADDR       0x48
 
 /* =========================================================
    SYSTEM CLOCK 84 MHz
@@ -67,6 +69,10 @@ void SystemClock_Config(void)
     while((RCC->CFGR & RCC_CFGR_SWS) != RCC_CFGR_SWS_PLL);
 }
 
+void delay(int ncount)
+{
+	while(ncount--);
+}
 /* =========================================================
    USART2 INIT
 ========================================================= */
@@ -115,23 +121,122 @@ void Motor_DIR_Init(void)
     GPIOD->MODER |= 0x55;
 }
 
-/*void Motor_Set(RobotCmd_t cmd, uint32_t speed)
+void config_I2C1(void)
 {
-    GPIOD->ODR &= ~0x0F;
+    // Configuration GPIO pour I2C1
+    RCC->AHB1ENR |= RCC_AHB1ENR_GPIOBEN;  
+    GPIOB->OTYPER |= (1<<6) | (1<<7);//GPIO_OTYPER_OT6 | GPIO_OTYPER_OT7;  
+    GPIOB->MODER |= GPIO_MODER_MODER6_1 | GPIO_MODER_MODER7_1; 
+    GPIOB->AFR[0] |= (4<<24) | (4<<28);//GPIO_AFRL_AFRL6_2 | GPIO_AFRL_AFRL7_2;  
 
-    if(cmd==CMD_STOP){
-        TIM4->CCR1=TIM4->CCR2=TIM4->CCR3=TIM4->CCR4=0;
-        return;
-    }
-
-    if(cmd==CMD_FORWARD)  GPIOD->ODR |= (1<<0)|(1<<2);
-    if(cmd==CMD_BACKWARD) GPIOD->ODR |= (1<<1)|(1<<3);
-    if(cmd==CMD_LEFT)     GPIOD->ODR |= (1<<1)|(1<<2);
-    if(cmd==CMD_RIGHT)    GPIOD->ODR |= (1<<0)|(1<<3);
-
-    TIM4->CCR1=TIM4->CCR2=TIM4->CCR3=TIM4->CCR4=speed;
+    RCC->APB1ENR |= RCC_APB1ENR_I2C1EN; 
+    // Configure I2C1 for 100 kHz	
+    I2C1->CCR &= ~I2C_CCR_FS;  
+    I2C1->CR2 = 42;  // APB1 = 42 MHz frequency in MHz
+    I2C1->CCR = 210; // 42MHz / (2 * 100kHz) = 210
+    I2C1->TRISE = 43;  // (1000ns / 23.8ns) + 1 = 43
+    I2C1->CR1 |= I2C_CR1_PE; 
 }
-*/
+/* ========== DS1621 Functions ========== */
+/**
+  *   Envoi d'une commande I2C au DS1621
+  */
+void I2C_COMMAND(int command)
+{
+    I2C1->CR1 |= I2C_CR1_START; 
+    while (!(I2C1->SR1 & I2C_SR1_SB));  
+    I2C1->DR = DS1621_WRITE_ADDR;  
+    while (!(I2C1->SR1 & I2C_SR1_ADDR)); 
+    (void)I2C1->SR1;
+    (void)I2C1->SR2;
+
+    while (!(I2C1->SR1 & I2C_SR1_TXE));  
+    I2C1->DR = command; 
+
+    I2C1->CR1 |= I2C_CR1_STOP;
+    while(I2C1->CR1 & I2C_CR1_STOP);
+}
+/**
+  *   Démarrage de la conversion DS1621
+  */
+
+void Start_DS1621_Conv(void) 
+{
+    I2C_COMMAND(DS1621_START_CONVERSION); 
+    delay(10);
+}
+/**
+  *   Initialisation du DS1621
+  */
+void DS1621_Init(void) 
+{
+    // Send Access Config command
+    I2C1->CR1 |= I2C_CR1_START; 
+    while (!(I2C1->SR1 & I2C_SR1_SB));  
+    I2C1->DR = DS1621_WRITE_ADDR;  
+    while (!(I2C1->SR1 & I2C_SR1_ADDR)); 
+    (void)I2C1->SR1;  
+    (void)I2C1->SR2;
+
+    while (!(I2C1->SR1 & I2C_SR1_TXE));  
+    I2C1->DR = DS1621_ACCESS_CONFIG; 
+    
+    while (!(I2C1->SR1 & I2C_SR1_TXE));  
+    I2C1->DR = 0x00;  // Set continuous conversion mode
+
+    I2C1->CR1 |= I2C_CR1_STOP;
+    while(I2C1->CR1 & I2C_CR1_STOP);
+    
+    delay(10);
+    
+    // Start conversion
+    Start_DS1621_Conv();
+}
+
+/*
+  *  Lecture de la température du DS1621
+  *  Température en °C
+ */
+float I2C_ReadTemperature(void) 
+{
+    int Msb, Lsb;
+    float Temp;
+
+    I2C_COMMAND(DS1621_READ_TEMP);  
+    delay(5);
+    
+    I2C1->CR1 |= I2C_CR1_START;  
+    while (!(I2C1->SR1 & I2C_SR1_SB));  
+
+    I2C1->DR = DS1621_READ_ADDR;  
+    while (!(I2C1->SR1 & I2C_SR1_ADDR));  
+    (void)I2C1->SR1;  
+    (void)I2C1->SR2;
+
+    I2C1->CR1 |= I2C_CR1_ACK; 
+    while (!(I2C1->SR1 & I2C_SR1_RXNE));  
+    Msb = I2C1->DR;  
+
+    I2C1->CR1 &= ~I2C_CR1_ACK; 
+    I2C1->CR1 |= I2C_CR1_STOP;
+    while (!(I2C1->SR1 & I2C_SR1_RXNE));  
+    Lsb = I2C1->DR; 
+
+    if (Msb & 0x80) {  // Negative temperature
+        Temp = Msb - 256;
+    } else {            // Positive temperature
+        Temp = Msb;
+    }
+    
+    // Add 0.5 degrees if bit 7 of LSB is set
+    if (Lsb & 0x80) {
+        Temp += 0.5;
+    }
+    
+    while(I2C1->CR1 & I2C_CR1_STOP);
+    
+    return Temp;
+}
 
 void Motor_Set(RobotCmd_t cmd, uint32_t speed)
 {
@@ -181,11 +286,13 @@ void TIM2_Init(void)
     RCC->APB1ENR |= RCC_APB1ENR_TIM2EN;
     TIM2->PSC = 8399;
     TIM2->ARR = 149999;
+	  TIM2->CR2 &= ~TIM_CR2_MMS;
+
     TIM2->CR2 |= TIM_CR2_MMS_1;
     TIM2->CR1 |= TIM_CR1_CEN;
 }
 
-void ADC1_Init(void)
+/*void ADC1_Init(void)
 {
     RCC->APB2ENR |= RCC_APB2ENR_ADC1EN;
     RCC->AHB1ENR |= RCC_AHB1ENR_GPIOAEN;
@@ -200,6 +307,30 @@ void ADC1_Init(void)
 
     NVIC_EnableIRQ(ADC_IRQn);
 }
+*/
+void ADC1_Init(void)
+{
+    RCC->APB2ENR |= RCC_APB2ENR_ADC1EN;
+    RCC->AHB1ENR |= RCC_AHB1ENR_GPIOAEN;
+
+    // PA4 PA5 PA6 analog
+    GPIOA->MODER |= (3<<8)|(3<<10)|(3<<12);
+
+    ADC1->CR1 = ADC_CR1_SCAN | ADC_CR1_EOCIE;
+
+    ADC1->CR2 = ADC_CR2_EXTEN_0;     // Trigger rising edge
+    ADC1->CR2 |= (6 << 24);          // TIM2 TRGO
+
+    ADC1->SQR1 |= (2 << 20);         // 3 conversions
+    ADC1->SQR3 = (4 << 0) | (5 << 5) | (6 << 10);
+
+    ADC1->CR2 |= ADC_CR2_ADON;
+
+    NVIC_EnableIRQ(ADC_IRQn);
+
+    ADC1->CR2 |= ADC_CR2_SWSTART;
+}
+
 
 void ADC_IRQHandler(void)
 {
@@ -236,31 +367,54 @@ void vTask_ADC_CH1(void *p){uint16_t v;while(1){v=ADC_VALUE[0];xQueueSend(ADC_Qu
 void vTask_ADC_CH2(void *p){uint16_t v;while(1){v=ADC_VALUE[1];xQueueSend(ADC_Queue,&v,0);vTaskDelay(1000);}}
 void vTask_ADC_CH3(void *p){uint16_t v;while(1){v=ADC_VALUE[2];xQueueSend(ADC_Queue,&v,0);vTaskDelay(1000);}}
 
+
 void vTask_Receive_Data(void *p)
 {
-    uint16_t buf[4],val; uint8_t i=0;
-    while(1){
-        if(xQueueReceive(ADC_Queue,&val,portMAX_DELAY)){
-            buf[i++]=val;
-            if(i==3){
-                buf[3]=25; // température simulée
-                xQueueSend(Buffer_Queue,buf,portMAX_DELAY);
-                i=0;
+    uint16_t buf[4], val;
+    uint8_t i = 0;
+    float temp;
+
+    while(1)
+    {
+        if(xQueueReceive(ADC_Queue, &val, portMAX_DELAY))
+        {
+            buf[i++] = val;
+
+            if(i == 3)
+            {
+                temp = I2C_ReadTemperature();   // ? VRAIE LECTURE
+                buf[3] = (uint16_t)(temp * 10); // ex: 25.5 ? 255
+
+                xQueueSend(Buffer_Queue, buf, portMAX_DELAY);
+                i = 0;
             }
         }
     }
 }
-void vTask_Send_To_Smartphone(void *p)
+
+/*
+
+
+*/
+void vTask_Send_To_Smartphone(void *arg)
 {
-    uint16_t b[4]; char msg[80];
-    while(1){
-        if(xQueueReceive(Buffer_Queue,b,portMAX_DELAY)){
-            sprintf(msg,"ADC:%u %u %u TEMP:%u\r\n",b[0],b[1],b[2],b[3]);
+    uint16_t b[4];
+    char msg[80];
+
+    while(1)
+    {
+        if(xQueueReceive(Buffer_Queue, b, portMAX_DELAY))
+        {
+            sprintf(msg,
+                "ADC:%u %u %u TEMP:%u.%u C\r\n",
+                b[0], b[1], b[2],
+                b[3] / 10, b[3] % 10
+            );
+
             USART2_SendString(msg);
         }
     }
 }
-
 
 //////////////////////////////////////
 
@@ -334,7 +488,10 @@ int main(void)
     Motor_DIR_Init();
     TIM2_Init();
     ADC1_Init();
-
+    config_I2C1();      // Configuration I2C
+    DS1621_Init();      // Initialisation DS1621
+	
+	
     ADC_Queue = xQueueCreate(3,sizeof(uint16_t));
     Buffer_Queue = xQueueCreate(1,sizeof(uint16_t)*4);
     QUEUE_REC_CMD = xQueueCreate(5,RX_BUFFER_SIZE);
